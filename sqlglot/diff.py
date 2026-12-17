@@ -194,7 +194,9 @@ class ChangeDistiller:
         }
         self._unmatched_source_nodes = set(self._source_index) - set(pre_matched_nodes)
         self._unmatched_target_nodes = set(self._target_index) - set(pre_matched_nodes.values())
-        self._bigram_histo_cache: dict[int, defaultdict[str, int]] = {}
+        self._bigram_histo_cache: dict[int, tuple[dict[str, int], int, frozenset[tuple[str, int]]]] = {}
+        self._expr_histo_cache: dict[exp.Expr, tuple[dict[str, int], int, frozenset[tuple[str, int]]]] = {}
+        self._str_histo_cache: dict[str, tuple[dict[str, int], int, frozenset[tuple[str, int]]]] = {}
 
         matching_set = self._compute_matching_set() | set(pre_matched_nodes.items())
         return self._generate_edit_script(dict(matching_set), delta_only)
@@ -274,129 +276,417 @@ class ChangeDistiller:
         return move_edits
 
     def _compute_matching_set(self) -> set[tuple[int, int]]:
-        leaves_matching_set = self._compute_leaf_matching_set()
+        source_leaves, source_leaves_by_node = _compute_subtree_leaves(self._source)
+        target_leaves, target_leaves_by_node = _compute_subtree_leaves(self._target)
+
+        leaves_matching_set = self._compute_leaf_matching_set(source_leaves, target_leaves)
         matching_set = leaves_matching_set.copy()
 
         matched_target_leaves: dict[int, list[int]] = defaultdict(list)
         for source_leaf_id, target_leaf_id in leaves_matching_set:
             matched_target_leaves[source_leaf_id].append(target_leaf_id)
 
-        ordered_unmatched_source_nodes = {
-            id(n): None for n in self._source.bfs() if id(n) in self._unmatched_source_nodes
-        }
-        ordered_unmatched_target_nodes = {
-            id(n): None for n in self._target.bfs() if id(n) in self._unmatched_target_nodes
-        }
+        unmatched_src = self._unmatched_source_nodes
+        unmatched_tgt = self._unmatched_target_nodes
 
-        target_leaf_ids_cache: dict[int, set[int]] = {}
+        ordered_unmatched_source_nodes = [
+            id(n) for n in self._source.bfs() if id(n) in unmatched_src
+        ]
+
+        if self.t <= 0.0:
+            # Rare path when t <= 0 permits zero-leaf-overlap interior matches
+            ordered_unmatched_target_nodes = {
+                id(n): None for n in self._target.bfs() if id(n) in unmatched_tgt
+            }
+            target_leaf_sets: dict[int, set[int]] = {}
+            for source_node_id in ordered_unmatched_source_nodes:
+                source_node = self._source_index[source_node_id]
+                source_leaf_ids = source_leaves_by_node[source_node_id]
+                source_leaves_num = len(source_leaf_ids)
+                candidate_target_leaf_ids = [
+                    tlid
+                    for slid in source_leaf_ids
+                    for tlid in matched_target_leaves.get(slid, ())
+                ]
+                for target_node_id in ordered_unmatched_target_nodes:
+                    target_node = self._target_index[target_node_id]
+                    if _is_same_type(source_node, target_node):
+                        target_leaf_ids = target_leaf_sets.get(target_node_id)
+                        if target_leaf_ids is None:
+                            target_leaf_ids = set(target_leaves_by_node[target_node_id])
+                            target_leaf_sets[target_node_id] = target_leaf_ids
+                        target_leaves_num = len(target_leaf_ids)
+                        max_leaves_num = max(source_leaves_num, target_leaves_num)
+                        common_leaves_num = (
+                            sum(1 for tid in candidate_target_leaf_ids if tid in target_leaf_ids)
+                            if max_leaves_num
+                            else 0
+                        )
+                        leaf_similarity_score = (
+                            common_leaves_num / max_leaves_num if max_leaves_num else 0.0
+                        )
+                        adjusted_t = self.t if min(source_leaves_num, target_leaves_num) > 4 else 0.4
+                        if leaf_similarity_score >= 0.8 or (
+                            leaf_similarity_score >= adjusted_t
+                            and self._dice_coefficient(source_node, target_node) >= self.f
+                        ):
+                            matching_set.add((source_node_id, target_node_id))
+                            unmatched_src.remove(source_node_id)
+                            unmatched_tgt.remove(target_node_id)
+                            ordered_unmatched_target_nodes.pop(target_node_id, None)
+                            target_leaf_sets.pop(target_node_id, None)
+                            break
+            return matching_set
+
+        tgt_bfs_rank: dict[int, int] = {}
+        tgt_type_key: dict[int, t.Any] = {}
+        tgt_type_counts: dict[t.Any, int] = defaultdict(int)
+        for rank, n in enumerate(self._target.bfs()):
+            nid = id(n)
+            if nid in unmatched_tgt:
+                tgt_bfs_rank[nid] = rank
+                tk = _node_type_key(n)
+                tgt_type_key[nid] = tk
+                tgt_type_counts[tk] += 1
+
+        target_index = self._target_index
+        source_index = self._source_index
+        self_t = self.t
+        self_f = self.f
 
         for source_node_id in ordered_unmatched_source_nodes:
-            source_node = self._source_index[source_node_id]
-            source_leaf_ids = None
+            source_node = source_index[source_node_id]
+            s_tk = _node_type_key(source_node)
+            if not tgt_type_counts.get(s_tk):
+                continue
 
-            for target_node_id in ordered_unmatched_target_nodes:
-                target_node = self._target_index[target_node_id]
-                if _is_same_type(source_node, target_node):
-                    if source_leaf_ids is None:
-                        source_leaf_ids = {id(l) for l in _get_expression_leaves(source_node)}
-                        source_leaves_num = len(source_leaf_ids)
-                        candidate_target_leaf_ids = [
-                            target_leaf_id
-                            for source_leaf_id in source_leaf_ids
-                            for target_leaf_id in matched_target_leaves.get(source_leaf_id, ())
-                        ]
+            s_leaf_ids = source_leaves_by_node[source_node_id]
+            source_leaves_num = len(s_leaf_ids)
 
-                    target_leaf_ids = target_leaf_ids_cache.get(target_node_id)
-                    if target_leaf_ids is None:
-                        target_leaf_ids = {id(l) for l in _get_expression_leaves(target_node)}
-                        target_leaf_ids_cache[target_node_id] = target_leaf_ids
+            overlap_counts: dict[int, int] = {}
+            for s_lid in s_leaf_ids:
+                t_lids = matched_target_leaves.get(s_lid)
+                if not t_lids:
+                    continue
+                for t_lid in t_lids:
+                    curr: exp.Expr | None = target_index[t_lid]
+                    while curr is not None:
+                        cid = id(curr)
+                        if cid in unmatched_tgt and tgt_type_key.get(cid) == s_tk:
+                            overlap_counts[cid] = overlap_counts.get(cid, 0) + 1
+                        curr = curr.parent
 
-                    target_leaves_num = len(target_leaf_ids)
-                    max_leaves_num = max(source_leaves_num, target_leaves_num)
-                    if max_leaves_num:
-                        common_leaves_num = sum(
-                            1 for t in candidate_target_leaf_ids if t in target_leaf_ids
-                        )
-                        leaf_similarity_score = common_leaves_num / max_leaves_num
-                    else:
-                        leaf_similarity_score = 0.0
+            if not overlap_counts:
+                continue
 
-                    adjusted_t = self.t if min(source_leaves_num, target_leaves_num) > 4 else 0.4
+            candidates = (
+                sorted(overlap_counts.items(), key=lambda kv: tgt_bfs_rank[kv[0]])
+                if len(overlap_counts) > 1
+                else list(overlap_counts.items())
+            )
 
-                    if leaf_similarity_score >= 0.8 or (
-                        leaf_similarity_score >= adjusted_t
-                        and self._dice_coefficient(source_node, target_node) >= self.f
-                    ):
-                        matching_set.add((source_node_id, target_node_id))
-                        self._unmatched_source_nodes.remove(source_node_id)
-                        self._unmatched_target_nodes.remove(target_node_id)
-                        ordered_unmatched_target_nodes.pop(target_node_id, None)
-                        target_leaf_ids_cache.pop(target_node_id, None)
-                        break
+            for target_node_id, common_leaves_num in candidates:
+                target_leaves_num = len(target_leaves_by_node[target_node_id])
+                max_leaves_num = (
+                    source_leaves_num if source_leaves_num >= target_leaves_num else target_leaves_num
+                )
+                leaf_similarity_score = common_leaves_num / max_leaves_num
+                min_leaves_num = (
+                    source_leaves_num if source_leaves_num <= target_leaves_num else target_leaves_num
+                )
+                adjusted_t = self_t if min_leaves_num > 4 else 0.4
+
+                if leaf_similarity_score >= 0.8 or (
+                    leaf_similarity_score >= adjusted_t
+                    and self._dice_coefficient(source_node, target_index[target_node_id]) >= self_f
+                ):
+                    matching_set.add((source_node_id, target_node_id))
+                    unmatched_src.remove(source_node_id)
+                    unmatched_tgt.remove(target_node_id)
+                    tgt_type_counts[s_tk] -= 1
+                    break
 
         return matching_set
 
-    def _compute_leaf_matching_set(self) -> set[tuple[int, int]]:
-        candidate_matchings: list[tuple[float, int, int, exp.Expr, exp.Expr]] = []
-        source_expression_leaves = list(_get_expression_leaves(self._source))
-        target_expression_leaves = list(_get_expression_leaves(self._target))
-        for source_leaf in source_expression_leaves:
-            for target_leaf in target_expression_leaves:
-                if _is_same_type(source_leaf, target_leaf):
-                    similarity_score = self._dice_coefficient(source_leaf, target_leaf)
-                    if similarity_score >= self.f:
-                        heappush(
-                            candidate_matchings,
-                            (
-                                -similarity_score,
-                                -_parent_similarity_score(source_leaf, target_leaf),
-                                len(candidate_matchings),
-                                source_leaf,
-                                target_leaf,
-                            ),
-                        )
+    def _compute_leaf_matching_set(
+        self,
+        source_expression_leaves: list[exp.Expr] | None = None,
+        target_expression_leaves: list[exp.Expr] | None = None,
+    ) -> set[tuple[int, int]]:
+        if self.f > 1.0:
+            return set()
 
-        # Pick best matchings based on the highest score
-        matching_set = set()
-        while candidate_matchings:
-            _, _, _, source_leaf, target_leaf = heappop(candidate_matchings)
-            if (
-                id(source_leaf) in self._unmatched_source_nodes
-                and id(target_leaf) in self._unmatched_target_nodes
-            ):
-                matching_set.add((id(source_leaf), id(target_leaf)))
-                self._unmatched_source_nodes.remove(id(source_leaf))
-                self._unmatched_target_nodes.remove(id(target_leaf))
+        if source_expression_leaves is None:
+            source_expression_leaves = list(_get_expression_leaves(self._source))
+        if target_expression_leaves is None:
+            target_expression_leaves = list(_get_expression_leaves(self._target))
+        if not source_expression_leaves or not target_expression_leaves:
+            return set()
+
+        unmatched_src = self._unmatched_source_nodes
+        unmatched_tgt = self._unmatched_target_nodes
+
+        src_by_type: dict[t.Any, list[tuple[int, exp.Expr]]] = defaultdict(list)
+        tgt_by_type: dict[t.Any, list[tuple[int, exp.Expr]]] = defaultdict(list)
+        for s_idx, leaf in enumerate(source_expression_leaves):
+            if id(leaf) in unmatched_src:
+                src_by_type[_node_type_key(leaf)].append((s_idx, leaf))
+        for t_idx, leaf in enumerate(target_expression_leaves):
+            if id(leaf) in unmatched_tgt:
+                tgt_by_type[_node_type_key(leaf)].append((t_idx, leaf))
+
+        matching_set: set[tuple[int, int]] = set()
+        f = self.f
+        parent_chains: dict[int, tuple[type, ...]] = {}
+
+        def get_chain(node: exp.Expr) -> tuple[type, ...]:
+            nid = id(node)
+            ch = parent_chains.get(nid)
+            if ch is None:
+                ch = _parent_type_chain(node)
+                parent_chains[nid] = ch
+            return ch
+
+        for type_key, s_list in src_by_type.items():
+            t_list = tgt_by_type.get(type_key)
+            if not t_list:
+                continue
+
+            # Phase 1: Exact Dice == 1.0 buckets (disjoint equivalence classes, strictly before score < 1.0)
+            s_exact: dict[t.Any, list[tuple[int, exp.Expr]]] = defaultdict(list)
+            t_exact: dict[t.Any, list[tuple[int, exp.Expr]]] = defaultdict(list)
+            s_info: dict[int, tuple[dict[str, int], int, frozenset[tuple[str, int]]]] = {}
+            t_info: dict[int, tuple[dict[str, int], int, frozenset[tuple[str, int]]]] = {}
+
+            for s_idx, leaf in s_list:
+                histo, glen, fkey = self._bigram_histo_info(leaf)
+                s_info[s_idx] = (histo, glen, fkey)
+                s_exact[(1, fkey) if glen > 0 else (0, leaf)].append((s_idx, leaf))
+
+            for t_idx, leaf in t_list:
+                histo, glen, fkey = self._bigram_histo_info(leaf)
+                t_info[t_idx] = (histo, glen, fkey)
+                t_exact[(1, fkey) if glen > 0 else (0, leaf)].append((t_idx, leaf))
+
+            for ekey, s_group in s_exact.items():
+                t_group = t_exact.get(ekey)
+                if not t_group:
+                    continue
+                if len(s_group) == 1 and len(t_group) == 1:
+                    s_leaf, t_leaf = s_group[0][1], t_group[0][1]
+                    sid, tid = id(s_leaf), id(t_leaf)
+                    matching_set.add((sid, tid))
+                    unmatched_src.remove(sid)
+                    unmatched_tgt.remove(tid)
+                else:
+                    s_chains = [(s_idx, s_leaf, get_chain(s_leaf)) for s_idx, s_leaf in s_group]
+                    t_chains = [(t_idx, t_leaf, get_chain(t_leaf)) for t_idx, t_leaf in t_group]
+                    bucket_heap: list[tuple[int, int, int, exp.Expr, exp.Expr]] = []
+                    for s_idx, s_leaf, sc in s_chains:
+                        for t_idx, t_leaf, tc in t_chains:
+                            heappush(
+                                bucket_heap,
+                                (-_chain_similarity(sc, tc), s_idx, t_idx, s_leaf, t_leaf),
+                            )
+                    while bucket_heap:
+                        _, _, _, s_leaf, t_leaf = heappop(bucket_heap)
+                        sid, tid = id(s_leaf), id(t_leaf)
+                        if sid in unmatched_src and tid in unmatched_tgt:
+                            matching_set.add((sid, tid))
+                            unmatched_src.remove(sid)
+                            unmatched_tgt.remove(tid)
+
+            # Phase 2: Fuzzy matching (score < 1.0 and >= f) on remaining unmatched leaves via bigram index
+            rem_s = [(s_idx, leaf) for s_idx, leaf in s_list if id(leaf) in unmatched_src]
+            rem_t = [(t_idx, leaf) for t_idx, leaf in t_list if id(leaf) in unmatched_tgt]
+            if not rem_s or not rem_t:
+                continue
+
+            t_groups: list[tuple[dict[str, int], int, list[tuple[int, exp.Expr]]]] = []
+            t_key_to_gid: dict[frozenset[tuple[str, int]] | None, int] = {}
+            bigram_index: dict[str, list[int]] = defaultdict(list)
+            for t_idx, t_leaf in rem_t:
+                histo, glen, fkey = t_info[t_idx]
+                if glen == 0 and f > 0.0:
+                    continue
+                gkey = fkey if glen > 0 else None
+                gid = t_key_to_gid.get(gkey)
+                if gid is None:
+                    gid = len(t_groups)
+                    t_key_to_gid[gkey] = gid
+                    t_groups.append((histo, glen, [(t_idx, t_leaf)]))
+                    if f > 0.0:
+                        for bg in histo:
+                            bigram_index[bg].append(gid)
+                else:
+                    t_groups[gid][2].append((t_idx, t_leaf))
+
+            if not t_groups:
+                continue
+
+            s_groups: dict[frozenset[tuple[str, int]] | None, list[tuple[int, exp.Expr]]] = defaultdict(list)
+            for s_idx, s_leaf in rem_s:
+                histo, glen, fkey = s_info[s_idx]
+                if glen == 0 and f > 0.0:
+                    continue
+                s_groups[fkey if glen > 0 else None].append((s_idx, s_leaf))
+
+            candidate_matchings: list[tuple[float, int, int, int, exp.Expr, exp.Expr]] = []
+            for s_items in s_groups.values():
+                s_histo, s_len, _ = s_info[s_items[0][0]]
+                if f > 0.0:
+                    cand_gids: t.Iterable[int] = set().union(
+                        *(bigram_index[bg] for bg in s_histo if bg in bigram_index)
+                    ) if s_histo else ()
+                    min_t_len = (f * s_len) / (2.0 - f)
+                    max_t_len = ((2.0 - f) * s_len) / f
+                else:
+                    cand_gids = range(len(t_groups))
+                    min_t_len = 0.0
+                    max_t_len = float("inf")
+
+                for gid in cand_gids:
+                    t_histo, t_len, t_items = t_groups[gid]
+                    if t_len < min_t_len or t_len > max_t_len:
+                        continue
+                    total_grams = s_len + t_len
+                    if not total_grams:
+                        score = 0.0
+                    else:
+                        sh, th = (s_histo, t_histo) if len(s_histo) <= len(t_histo) else (t_histo, s_histo)
+                        overlap = 0
+                        for bg, sc in sh.items():
+                            tc = th.get(bg)
+                            if tc is not None:
+                                overlap += sc if sc < tc else tc
+                        score = 2 * overlap / total_grams
+                    if score >= f:
+                        for s_idx, s_leaf in s_items:
+                            sc = get_chain(s_leaf)
+                            for t_idx, t_leaf in t_items:
+                                heappush(
+                                    candidate_matchings,
+                                    (
+                                        -score,
+                                        -_chain_similarity(sc, get_chain(t_leaf)),
+                                        s_idx,
+                                        t_idx,
+                                        s_leaf,
+                                        t_leaf,
+                                    ),
+                                )
+
+            while candidate_matchings:
+                _, _, _, _, s_leaf, t_leaf = heappop(candidate_matchings)
+                sid, tid = id(s_leaf), id(t_leaf)
+                if sid in unmatched_src and tid in unmatched_tgt:
+                    matching_set.add((sid, tid))
+                    unmatched_src.remove(sid)
+                    unmatched_tgt.remove(tid)
 
         return matching_set
 
     def _dice_coefficient(self, source: exp.Expr, target: exp.Expr) -> float:
-        source_histo = self._bigram_histo(source)
-        target_histo = self._bigram_histo(target)
+        if source == target:
+            return 1.0
+        source_histo, s_len, _ = self._bigram_histo_info(source)
+        target_histo, t_len, _ = self._bigram_histo_info(target)
 
-        total_grams = sum(source_histo.values()) + sum(target_histo.values())
+        total_grams = s_len + t_len
         if not total_grams:
-            return 1.0 if source == target else 0.0
+            return 0.0
 
+        if len(source_histo) > len(target_histo):
+            source_histo, target_histo = target_histo, source_histo
         overlap_len = 0
-        overlapping_grams = set(source_histo) & set(target_histo)
-        for g in overlapping_grams:
-            overlap_len += min(source_histo[g], target_histo[g])
+        for g, sc in source_histo.items():
+            tc = target_histo.get(g)
+            if tc is not None:
+                overlap_len += sc if sc < tc else tc
 
         return 2 * overlap_len / total_grams
 
-    def _bigram_histo(self, expression: exp.Expr) -> defaultdict[str, int]:
-        if id(expression) in self._bigram_histo_cache:
-            return self._bigram_histo_cache[id(expression)]
+    def _bigram_histo_info(
+        self, expression: exp.Expr
+    ) -> tuple[dict[str, int], int, frozenset[tuple[str, int]]]:
+        eid = id(expression)
+        cached = self._bigram_histo_cache.get(eid)
+        if cached is not None:
+            return cached
+
+        expr_cached = self._expr_histo_cache.get(expression)
+        if expr_cached is not None:
+            self._bigram_histo_cache[eid] = expr_cached
+            return expr_cached
 
         expression_str = self._sql_generator.generate(expression)
-        count = max(0, len(expression_str) - 1)
-        bigram_histo: defaultdict[str, int] = defaultdict(int)
-        for i in range(count):
-            bigram_histo[expression_str[i : i + 2]] += 1
+        str_cached = self._str_histo_cache.get(expression_str)
+        if str_cached is None:
+            count = max(0, len(expression_str) - 1)
+            bigram_histo: dict[str, int] = {}
+            for i in range(count):
+                bg = expression_str[i : i + 2]
+                bigram_histo[bg] = bigram_histo.get(bg, 0) + 1
+            str_cached = (bigram_histo, count, frozenset(bigram_histo.items()))
+            self._str_histo_cache[expression_str] = str_cached
 
-        self._bigram_histo_cache[id(expression)] = bigram_histo
-        return bigram_histo
+        self._expr_histo_cache[expression] = str_cached
+        self._bigram_histo_cache[eid] = str_cached
+        return str_cached
+
+
+def _node_type_key(node: exp.Expr) -> t.Any:
+    node_type = type(node)
+    if node_type is exp.Join or isinstance(node, exp.Join):
+        return (node_type, node.args.get("side"))
+    if node_type is exp.Anonymous or isinstance(node, exp.Anonymous):
+        return (node_type, node.this)
+    return node_type
+
+
+def _parent_type_chain(node: exp.Expr) -> tuple[type, ...]:
+    chain_types: list[type] = []
+    curr: exp.Expr | None = node
+    while curr is not None:
+        chain_types.append(type(curr))
+        curr = curr.parent
+    return tuple(chain_types)
+
+
+def _chain_similarity(a: tuple[type, ...], b: tuple[type, ...]) -> int:
+    score = 0
+    for ta, tb in zip(a, b):
+        if ta is not tb:
+            break
+        score += 1
+    return score
+
+
+def _compute_subtree_leaves(root: exp.Expr) -> tuple[list[exp.Expr], dict[int, list[int]]]:
+    stack: list[tuple[exp.Expr, bool]] = [(root, False)]
+    leaves_by_node: dict[int, list[int]] = {}
+    all_leaves: list[exp.Expr] = []
+    while stack:
+        node, visited = stack.pop()
+        if visited:
+            node_leaves: list[int] = []
+            for child in node.iter_expressions():
+                if not isinstance(child, IGNORED_LEAF_EXPRESSION_TYPES):
+                    node_leaves.extend(leaves_by_node[id(child)])
+            if not node_leaves:
+                node_leaves = [id(node)]
+                all_leaves.append(node)
+            leaves_by_node[id(node)] = node_leaves
+        else:
+            stack.append((node, True))
+            children = [
+                c
+                for c in node.iter_expressions()
+                if not isinstance(c, IGNORED_LEAF_EXPRESSION_TYPES)
+            ]
+            for c in reversed(children):
+                stack.append((c, False))
+    return all_leaves, leaves_by_node
 
 
 def _get_expression_leaves(expression: exp.Expr) -> Iterator[exp.Expr]:
